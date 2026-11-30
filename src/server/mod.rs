@@ -190,6 +190,8 @@ fn shutdown_this_server(app: &mut AppState, session_guard: &mut Option<crate::pl
     // TerminateProcess is synchronous on Windows — processes are already dead.
     // Minimal delay for OS handle cleanup.
     std::thread::sleep(std::time::Duration::from_millis(10));
+    // Let one-shot replies already answered finish their close first.
+    crate::server::connection::wait_one_shot_replies(crate::server::connection::ONE_SHOT_EXIT_BUDGET);
     std::process::exit(0);
 }
 
@@ -427,16 +429,55 @@ fn spawn_plugin_scripts(app: &mut AppState) -> Vec<std::process::Child> {
     children
 }
 
+/// What a pane is spawned with, of the options a config file can change:
+/// default-shell, allow-predictions, the two Claude Code options and
+/// env-shim, in that order.
+type SpawnInputs = (String, bool, bool, bool, bool);
+
 /// What a spare shell in the pool was spawned with, of the options a config
 /// file can change: warm_pane_sync::for_option_change respawns the pool for
 /// each of them.
-fn pool_spawn_inputs(app: &AppState) -> (String, bool, bool, bool) {
+fn pool_spawn_inputs(app: &AppState) -> SpawnInputs {
     (
         app.default_shell.clone(),
         app.allow_predictions,
         app.claude_code_fix_tty,
         app.claude_code_force_interactive,
+        app.env_shim,
     )
+}
+
+/// What a claim of a standby respawns once it has loaded the config again.
+#[derive(Debug, PartialEq, Eq)]
+struct ClaimRespawn {
+    /// Window 0, before the reply: the config changed what it was spawned
+    /// with.
+    window0: bool,
+    /// Window 0, after the reply: only PATH changed (#773).
+    window0_after_reply: bool,
+    /// The spare pool, after the reply, and why.
+    pool: Option<&'static str>,
+}
+
+/// A standby spawned its window 0 pane and its pool with the config as it was
+/// when it booted (`at_boot`); the claim loaded the config again (`now`).
+/// tmux has no standby: a new session's first window runs with the config as
+/// it is, so whatever changed what a pane is spawned with respawns both
+/// (#1127). Comparing default-shell alone left env-shim, allow-predictions
+/// and the Claude Code options of the old config in the claimed session.
+fn claim_respawn(at_boot: &SpawnInputs, now: &SpawnInputs, env_adopted: bool, path_changed: bool) -> ClaimRespawn {
+    let spawn_changed = at_boot != now;
+    ClaimRespawn {
+        window0: spawn_changed,
+        window0_after_reply: path_changed && !spawn_changed,
+        pool: if spawn_changed {
+            Some("claim: spawn options changed since the standby booted")
+        } else if env_adopted {
+            Some("claim: client environment adopted")
+        } else {
+            None
+        },
+    }
 }
 
 /// Respawn the spare pool when a sourced file (a runtime `source-file`, or a
@@ -447,7 +488,7 @@ fn pool_spawn_inputs(app: &AppState) -> (String, bool, bool, bool) {
 fn reconcile_pool_after_source(
     app: &mut AppState,
     pty_system: &dyn portable_pty::PtySystem,
-    before: &(String, bool, bool, bool),
+    before: &SpawnInputs,
 ) {
     if pool_spawn_inputs(app) != *before {
         crate::warm_pane_sync::apply(
@@ -877,6 +918,32 @@ fn warm_spawner() -> Option<(u32, u64)> {
 /// How often an unclaimed standby asks whether it has been orphaned.
 const WARM_ORPHAN_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 
+/// How long an unclaimed standby outlives the last server of its namespace.
+///
+/// Closing the last session and opening psmux again a little later is the
+/// most common way to start it, and the standby is what makes that start warm
+/// (about 100 ms against about 500 ms cold). So an emptied namespace keeps its
+/// standby this long, then the standby ends: it never holds its shells forever.
+/// `PSMUX_WARM_EMPTY_GRACE_MS` overrides it (tests use a few seconds).
+const WARM_EMPTY_GRACE_DEFAULT: Duration = Duration::from_secs(15 * 60);
+
+fn warm_empty_grace() -> Duration {
+    static GRACE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *GRACE.get_or_init(|| {
+        std::env::var("PSMUX_WARM_EMPTY_GRACE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(Duration::from_millis)
+            .unwrap_or(WARM_EMPTY_GRACE_DEFAULT)
+    })
+}
+
+/// When this standby first saw its namespace empty, while it still is.
+static WARM_EMPTY_SINCE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// When the registry was last read for a live peer, once the grace is over.
+static WARM_EMPTY_LAST_WALK: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
 /// Whether this unclaimed standby must end, and why. See
 /// `session::warm_standby_verdict` for the rule and why it closes the
 /// kill-server race; this only gathers the facts.
@@ -884,7 +951,7 @@ fn check_warm_standby_orphaned(app: &AppState) -> crate::session::WarmStandbyVer
     let dir = crate::paths::psmux_dir();
     let dir_path = std::path::Path::new(&dir);
     let spawner = warm_spawner();
-    let facts = crate::session::WarmStandbyFacts {
+    let mut facts = crate::session::WarmStandbyFacts {
         own_creation: crate::platform::process_kill::process_creation_time(std::process::id()),
         spawner_creation: spawner.map(|(_, c)| c),
         // Creation time alone is not liveness (an exited process whose object
@@ -897,8 +964,58 @@ fn check_warm_standby_orphaned(app: &AppState) -> crate::session::WarmStandbyVer
             .unwrap_or(false),
         kill_marker: crate::session::read_kill_marker(dir_path, app.socket_name.as_deref()),
         data_dir_present: dir_path.is_dir(),
+        live_peer: None,
+        held: app.is_held_standby(),
     };
-    crate::session::warm_standby_verdict(&facts)
+    // A kill or a deleted data dir ends the standby at once, as before.
+    let base = crate::session::warm_standby_verdict(&facts);
+    let mut since = WARM_EMPTY_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    if base != crate::session::WarmStandbyVerdict::Keep {
+        *since = None;
+        return base;
+    }
+    // Only a standby whose spawner is gone (and is not the held empty server)
+    // can be in an emptied namespace. Everything else is master's check.
+    if facts.spawner_creation.is_none() || facts.spawner_alive || facts.held {
+        *since = None;
+        return base;
+    }
+    // The grace runs on this process's own clock, and the registry is NOT
+    // read while it runs: this check sits on the server thread that also
+    // answers claim-session, so a walk every tick slowed the warm claim the
+    // grace exists to keep (about 35 ms at p50). It is read once the grace is
+    // over, and then at most once a second: a live peer starts the grace
+    // again, none ends the standby.
+    let now = Instant::now();
+    let first = *since.get_or_insert(now);
+    if !crate::session::warm_empty_grace_over(first, now, warm_empty_grace()) {
+        return crate::session::WarmStandbyVerdict::Keep;
+    }
+    let mut last = WARM_EMPTY_LAST_WALK.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1)) {
+        return crate::session::WarmStandbyVerdict::Keep;
+    }
+    *last = Some(now);
+    facts.live_peer = Some(crate::session::namespace_has_live_peer(
+        dir_path,
+        app.socket_name.as_deref(),
+        std::process::id(),
+        |pid| {
+            if crate::platform::process_is_alive(pid) {
+                crate::platform::process_kill::process_creation_time(pid)
+            } else {
+                None
+            }
+        },
+    ));
+    let verdict = crate::session::warm_standby_verdict_with_peers(&facts);
+    if verdict != crate::session::WarmStandbyVerdict::NamespaceEmpty {
+        // A server of the namespace is running again: a new grace for the
+        // next time it empties.
+        *since = Some(now);
+        return crate::session::WarmStandbyVerdict::Keep;
+    }
+    verdict
 }
 
 /// Spawn a standby "warm server" process that pre-loads config + shell.
@@ -1773,6 +1890,7 @@ pub(crate) fn respawn_floating_pane(
             &app.environment,
             &removals,
             app.host_colors.as_ref(),
+            &crate::format::expand_format(&app.default_shell, &app),
         )
     };
     let Some(new_pane) = new_pane else {
@@ -2434,6 +2552,20 @@ fn run_copy_mode_command_by_name(app: &mut AppState, cmd: &str) {
     }
 }
 
+/// The `prefix` and `prefix2` values of the client state JSON, escaped for a
+/// JSON string. The frame is assembled with `format!`, so a prefix whose name
+/// holds a `\` (`C-\`, issue #1118) has to be escaped here, or it ends the
+/// string early and the client cannot parse a single frame (blank screen,
+/// prefix never recognised).
+pub(crate) fn prefix_json_strings(
+    prefix: &Option<(crossterm::event::KeyCode, crossterm::event::KeyModifiers)>,
+    prefix2: Option<&(crossterm::event::KeyCode, crossterm::event::KeyModifiers)>,
+) -> (String, String) {
+    (
+        json_escape_string(&crate::config::format_option_key(prefix)),
+        json_escape_string(&prefix2.map(format_key_binding).unwrap_or_default()),
+    )
+}
 
 pub fn run_server(session_name: String, socket_name: Option<String>, initial_command: Option<String>, raw_command: Option<Vec<String>>, start_dir: Option<String>, window_name: Option<String>, init_size: Option<(u16, u16)>, group_target: Option<String>, env_vars: Vec<(String, String)>) -> io::Result<()> {
     crate::startup_trace::mark("srv.entry");
@@ -2857,6 +2989,11 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                 Ok(wp) if p.boot == crate::pane::BootCommand::DefaultShell => {
                     app.warm_pane.push(wp);
                     let sync = crate::warm_pane_sync::for_post_config(&app);
+                    crate::warm_trace!("pool: post-config early pane={} spawned env_shim={} config env_shim={} -> {}", p.pane_id, p.env_shim, app.env_shim, match &sync {
+                        crate::warm_pane_sync::WarmPaneSync::Respawn(r) | crate::warm_pane_sync::WarmPaneSync::RespawnKeepInflight(r) => r,
+                        crate::warm_pane_sync::WarmPaneSync::Patch(_) => "patch",
+                        crate::warm_pane_sync::WarmPaneSync::Noop => "noop",
+                    });
                     crate::warm_pane_sync::apply(&mut app, &*pty_system, sync);
                 }
                 Ok(mut wp) => {
@@ -3254,7 +3391,21 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
         // handled here too, can never be undone halfway by the watchdog.
         if app.is_warm_server() && last_warm_orphan_check.elapsed() >= WARM_ORPHAN_CHECK_INTERVAL {
             last_warm_orphan_check = Instant::now();
-            let verdict = check_warm_standby_orphaned(&app);
+            let mut verdict = check_warm_standby_orphaned(&app);
+            // An empty namespace is not a kill: a `new-session` may be
+            // claiming this standby right now (it renames our .port first,
+            // then sends claim-session). Take the .port by the same rename;
+            // whoever renames it first wins, so a claim in flight keeps the
+            // standby and a standby that is leaving can never be claimed.
+            if verdict == crate::session::WarmStandbyVerdict::NamespaceEmpty {
+                let port_path = crate::paths::port_file(&app.port_file_base());
+                let retiring = format!("{}.retiring.{}", port_path, std::process::id());
+                if std::fs::rename(&port_path, &retiring).is_ok() {
+                    let _ = std::fs::remove_file(&retiring);
+                } else {
+                    verdict = crate::session::WarmStandbyVerdict::Keep;
+                }
+            }
             if verdict != crate::session::WarmStandbyVerdict::Keep {
                 warm_debug(&format!("standby orphaned ({:?}) -- exiting", verdict));
                 crate::session::remove_session_registry_files(std::path::Path::new(
@@ -3747,7 +3898,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         let cmdstr = cmd.clone().unwrap_or_default();
                         let sd = start_dir.clone().map(|d| expand_format(&d, &app)).filter(|d| !d.is_empty());
                         let pane_id = app.next_pane_id;
-                        if let Some(mut pane) = crate::popup::create_popup_pane(&cmdstr, sd.as_deref(), inner_h, inner_w, pane_id, &app.session_name, &app.environment, &app.env_scopes.child_removals(&app.environment), app.host_colors.as_ref()) {
+                        if let Some(mut pane) = crate::popup::create_popup_pane(&cmdstr, sd.as_deref(), inner_h, inner_w, pane_id, &app.session_name, &app.environment, &app.env_scopes.child_removals(&app.environment), app.host_colors.as_ref(), &expand_format(&app.default_shell, &app)) {
                             app.next_pane_id += 1;
                             let t = title.clone().unwrap_or_default();
                             if !t.is_empty() { pane.title = t.clone(); pane.title_locked = true; }
@@ -4103,6 +4254,9 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         let old_path = app.windows[app.active_idx].active_path.clone();
                         if pane_is_id {
                             switch_with_copy_save(&mut app, |app| { focus_pane_by_id(app, p); });
+                            // A floating pane comes to the front (cmd-select-pane.c:282,
+                            // window_redraw_active_switch).
+                            crate::tree::raise_floating_by_id(&mut app, p);
                         } else if let Some(pos) = p.checked_sub(app.pane_base_index_of(app.active_idx)) {
                             switch_with_copy_save(&mut app, |app| { focus_pane_by_index(app, pos); });
                         }
@@ -4292,6 +4446,8 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                             crate::warm_pane_sync::reap_inflight_spares();
                             std::thread::sleep(std::time::Duration::from_millis(10));
                             app.pipe_panes.clear();
+                            // Let one-shot replies already answered finish their close first.
+                            crate::server::connection::wait_one_shot_replies(crate::server::connection::ONE_SHOT_EXIT_BUDGET);
                             std::process::exit(0);
                         }
                     }
@@ -4356,8 +4512,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     if meta_dirty {
                         cached_windows_json = list_windows_json_with_tabs(&app)?;
                         cached_tree_json = list_tree_json(&app)?;
-                        cached_prefix_str = crate::config::format_option_key(&app.prefix_key);
-                        cached_prefix2_str = app.prefix2_key.as_ref().map(|k| format_key_binding(k)).unwrap_or_default();
+                        (cached_prefix_str, cached_prefix2_str) = prefix_json_strings(&app.prefix_key, app.prefix2_key.as_ref());
                         cached_base_index = app.window_base_index;
                         cached_pred_dim = app.prediction_dimming;
                         cached_status_style = app.status_style.clone();
@@ -5062,6 +5217,16 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                                 }
                             }
 
+                            // Issue #1095: on a host without win32 input mode a
+                            // record reader gets the keys whose legacy byte
+                            // that host turns into another key as their record.
+                            #[cfg(windows)]
+                            if matches!(app.mode, Mode::Passthrough)
+                                && crate::input::write_key_record_to_active(&mut app, key)
+                            {
+                                continue;
+                            }
+
                             // tmux reads modifiers in any order and case
                             // (key-string.c key_string_get_modifiers); the arms
                             // below match fixed prefixes, so a modified
@@ -5219,13 +5384,8 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                                                     // tmux's control byte.
                                                     send_text_to_active(&mut app, &String::from(ctrl as char))?;
                                                 } else {
-                                                    let vk = crate::platform::mouse_inject::char_to_vk(c);
-                                                    let scan = crate::platform::mouse_inject::vk_to_scan(vk);
-                                                    let u_char = (c.to_ascii_lowercase() as u16) & 0x1F;
-                                                    const LEFT_CTRL_PRESSED: u32 = 0x0008;
-                                                    let seq = crate::input::win32_input_key_seq(
-                                                        vk, scan, u_char, LEFT_CTRL_PRESSED,
-                                                    );
+                                                    let seq = crate::input::ctrl_letter_win32_seq(c)
+                                                        .unwrap_or_else(|| String::from(ctrl as char));
                                                     send_text_to_active(&mut app, &seq)?;
                                                     // Writing this LATCHES the receiving ConPTY into
                                                     // win32 input mode for good: conhost stops
@@ -5721,6 +5881,8 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // are already dead.  Minimal delay for OS handle cleanup.
                     std::thread::sleep(std::time::Duration::from_millis(10));
                     app.pipe_panes.clear();
+                    // Let one-shot replies already answered finish their close first.
+                    crate::server::connection::wait_one_shot_replies(crate::server::connection::ONE_SHOT_EXIT_BUDGET);
                     std::process::exit(0);
                 }
                 CtrlReq::HasSession(resp) => {
@@ -5990,9 +6152,11 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     app.hooks.clear();
                     app.defaults_suppressed = false;
                     crate::config::populate_default_bindings(&mut app);
-                    // The shell this standby booted with. Its window 0 pane
-                    // and every spare in its pool are already running it.
-                    let shell_at_boot = app.default_shell.clone();
+                    // What this standby booted with: the shell, and the
+                    // options its init script and environment were made from.
+                    // Its window 0 pane and every spare in its pool are already
+                    // running with them.
+                    let spawn_at_boot = pool_spawn_inputs(&app);
                     load_config(&mut app);
                     // Re-seed update-environment from the adopted (claiming
                     // client's) environment, replacing the standby's seed (#775).
@@ -6016,13 +6180,15 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // warm_pane_sync::for_post_config does for a cold server;
                     // the window 0 pane is the one thing that module never
                     // touches, hence respawn_active_pane here, with -k, which
-                    // on a standby is a pane nobody has typed into.
-                    let shell_now = app.default_shell.clone();
-                    let shell_changed = shell_now != shell_at_boot;
-                    if shell_changed {
+                    // on a standby is a pane nobody has typed into. The same
+                    // holds for env-shim, allow-predictions and the Claude Code
+                    // options, which the pane also took at its spawn.
+                    let spawn_now = pool_spawn_inputs(&app);
+                    let respawn = claim_respawn(&spawn_at_boot, &spawn_now, env_adopted, path_changed);
+                    if respawn.window0 {
                         warm_debug(&format!(
-                            "CLAIM: shell changed since standby boot ({:?} -> {:?}); respawning window 0 and the pool",
-                            shell_at_boot, shell_now
+                            "CLAIM: spawn options changed since standby boot ({:?} -> {:?}); respawning window 0 and the pool",
+                            spawn_at_boot, spawn_now
                         ));
                         if let Err(e) = respawn_active_pane(&mut app, Some(&*pty_system), None, true, None, false, &[]) {
                             warm_debug(&format!("CLAIM: window 0 respawn failed: {}", e));
@@ -6080,7 +6246,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // CreateProcessW contends with the replacement standby and
                     // the pool refill. Placed after the reply with the pool
                     // refill; no other request runs in between.
-                    if path_changed && !shell_changed {
+                    if respawn.window0_after_reply {
                         warm_debug("CLAIM: PATH changed by the claim; respawning window 0");
                         let respawn_dir = client_cwd
                             .as_deref()
@@ -6099,15 +6265,11 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // triggers in warm_pane_sync.  This is AFTER the claim
                     // response on purpose: the client is already unblocked, so
                     // the refill costs the user nothing.
-                    if env_adopted || shell_changed {
+                    if let Some(reason) = respawn.pool {
                         crate::warm_pane_sync::apply(
                             &mut app,
                             &*pty_system,
-                            crate::warm_pane_sync::WarmPaneSync::Respawn(if shell_changed {
-                                "claim: default-shell changed since the standby booted"
-                            } else {
-                                "claim: client environment adopted"
-                            }),
+                            crate::warm_pane_sync::WarmPaneSync::Respawn(reason),
                         );
                     }
                     // The config the claim loaded runs its commands now, on
@@ -7684,6 +7846,8 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         crate::warm_pane_sync::reap_inflight_spares();
                         std::thread::sleep(std::time::Duration::from_millis(10));
                         app.pipe_panes.clear();
+                        // Let one-shot replies already answered finish their close first.
+                        crate::server::connection::wait_one_shot_replies(crate::server::connection::ONE_SHOT_EXIT_BUDGET);
                         std::process::exit(0);
                     }
                 }
@@ -7784,6 +7948,8 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         crate::warm_pane_sync::reap_inflight_spares();
                         std::thread::sleep(std::time::Duration::from_millis(10));
                         app.pipe_panes.clear();
+                        // Let one-shot replies already answered finish their close first.
+                        crate::server::connection::wait_one_shot_replies(crate::server::connection::ONE_SHOT_EXIT_BUDGET);
                         std::process::exit(0);
                     }
                 }
@@ -7840,6 +8006,8 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         crate::warm_pane_sync::reap_inflight_spares();
                         std::thread::sleep(std::time::Duration::from_millis(10));
                         app.pipe_panes.clear();
+                        // Let one-shot replies already answered finish their close first.
+                        crate::server::connection::wait_one_shot_replies(crate::server::connection::ONE_SHOT_EXIT_BUDGET);
                         std::process::exit(0);
                     }
                 }
@@ -8299,7 +8467,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         state_dirty = true;
                     }
                 }
-                CtrlReq::DisplayPopup(req, close_on_exit) => {
+                CtrlReq::DisplayPopup(req, reply) => {
                     // Percentages resolve against the terminal area (#154), -T
                     // and -d expand as formats (e.g. #{pane_current_path}), and
                     // the PTY child is sized to the content area of the frame
@@ -8308,7 +8476,17 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // An EMPTY command runs an interactive shell (#351).
                     let area = (app.last_window_area.width, app.last_window_area.height);
                     let session_name = app.session_name.clone();
-                    crate::popup::open_display_popup(&mut app, req, area, close_on_exit, true, &session_name);
+                    let closing = req.close_existing;
+                    crate::popup::open_display_popup(&mut app, req, area, true, &session_name);
+                    // A command line waits until this popup closes, as tmux's
+                    // does (cmd-display-menu.c:696-703); -C closes and returns.
+                    if let Some(reply) = reply {
+                        if !closing && crate::popup::command_line_waits(&app) {
+                            crate::popup::wait_for_popup(&mut app, reply);
+                        } else {
+                            let _ = reply.send(String::new());
+                        }
+                    }
                     state_dirty = true;
                 }
                 CtrlReq::NewFloat { command, x, y, w, h, border, title, start_dir, detached, empty, resp, extra } => {
@@ -8352,6 +8530,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                             },
                             &app.env_scopes.child_removals(&app.environment),
                             app.host_colors.as_ref(),
+                            &crate::format::expand_format(&app.default_shell, &app),
                         )
                     };
                     if let Some(mut pane) = pane_opt {
@@ -8672,11 +8851,13 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     }
                 }
                 CtrlReq::PopupInput(data) => {
-                    if let Mode::PopupMode { ref mut popup_pane, .. } = app.mode {
+                    if let Mode::PopupMode { ref mut popup_pane, close, .. } = app.mode {
                         if let Some(ref mut pty) = popup_pane {
-                            // If child has exited, 'q' closes the popup
+                            // Escape and C-c close it with no -E, and once its
+                            // command has exited; -k lets any key close it
+                            // then, and q always did (PopupClose).
                             let child_exited = matches!(pty.child.try_wait(), Ok(Some(_)));
-                            if child_exited && data == b"q" {
+                            if close.closes_on_key(&data, child_exited) {
                                 app.mode = Mode::Passthrough;
                             } else if !child_exited {
                                 let _ = pty.writer.write_all(&data);
@@ -8768,7 +8949,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         process: None,
                         width: width.min(120),
                         height,
-                        close_on_exit: false,
+                        close: Default::default(),
                         popup_pane: None,
                         scroll_offset: 0,
                     };
@@ -8804,7 +8985,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                             process: None,
                             width: width.min(120),
                             height: height.min(40),
-                            close_on_exit: false,
+                            close: Default::default(),
                             popup_pane: None,
                             scroll_offset: 0,
                         };
@@ -9229,7 +9410,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         process: None,
                         width: width.min(120),
                         height,
-                        close_on_exit: false,
+                        close: Default::default(),
                         popup_pane: None,
                         scroll_offset: 0,
                     };
@@ -9278,6 +9459,13 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
             meta_dirty = true;
             state_dirty = true;
         }
+        // #1089, below build 22523 only: a frame that marked the active pane
+        // from a cached "not a record reader" owes one more frame once that
+        // answer is stale (window_ops::leaf_record_reader).  Elsewhere this is
+        // one false atomic load.
+        if crate::window_ops::take_reader_recheck_due() {
+            state_dirty = true;
+        }
         if state_dirty {
             crate::copy_mode::tick_auto_refresh(&mut app);
         }
@@ -9302,8 +9490,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
             if meta_dirty {
                 cached_windows_json = list_windows_json_with_tabs(&app)?;
                 cached_tree_json = list_tree_json(&app)?;
-                cached_prefix_str = crate::config::format_option_key(&app.prefix_key);
-                cached_prefix2_str = app.prefix2_key.as_ref().map(|k| format_key_binding(k)).unwrap_or_default();
+                (cached_prefix_str, cached_prefix2_str) = prefix_json_strings(&app.prefix_key, app.prefix2_key.as_ref());
                 cached_base_index = app.window_base_index;
                 cached_pred_dim = app.prediction_dimming;
                 cached_status_style = app.status_style.clone();
@@ -9551,15 +9738,24 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
         }
         // ── Popup child exit detection ──
         // Check if popup PTY's child process has exited; if so, auto-close.
-        if let Mode::PopupMode { ref mut popup_pane, close_on_exit, .. } = app.mode {
-            let should_close = if let Some(ref mut pane) = popup_pane {
-                matches!(pane.child.try_wait(), Ok(Some(_)))
-            } else { false };
-            if should_close && close_on_exit {
+        // A command line waiting on the popup keeps its command's status.
+        if !app.popup_waiters.is_empty() {
+            crate::popup::note_popup_exit(&mut app);
+        }
+        // Whether it closes then is -E's, -EE's (exit status 0 only) or -K's.
+        if let Mode::PopupMode { ref mut popup_pane, close, .. } = app.mode {
+            let should_close = match popup_pane {
+                Some(ref mut pane) => matches!(pane.child.try_wait(), Ok(Some(status)) if close.closes_on_exit(status.exit_code())),
+                None => false,
+            };
+            if should_close {
                 app.mode = Mode::Passthrough;
                 state_dirty = true;
             }
         }
+        // However the popup went away this round (its command's exit above, a
+        // key, -C, another overlay), the command lines waiting on it return.
+        crate::popup::settle_popup_waiters(&mut app);
         // Reap exited floating panes (tmux new-pane) across all windows: a float
         // whose child process has exited is removed, and the focus index is
         // fixed up so it never dangles past the end of the vec.
@@ -9761,6 +9957,8 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                 tree::pane_kill::flush(Duration::from_secs(3));
                 std::thread::sleep(std::time::Duration::from_millis(10));
                 app.pipe_panes.clear();
+                // Let one-shot replies already answered finish their close first.
+                crate::server::connection::wait_one_shot_replies(crate::server::connection::ONE_SHOT_EXIT_BUDGET);
                 std::process::exit(0);
             }
         }
@@ -9960,3 +10158,11 @@ mod tests_select_pane_input_off;
 #[cfg(test)]
 #[path = "../../tests-rs/test_control_subscription_targets.rs"]
 mod tests_control_subscription_targets;
+
+#[cfg(test)]
+#[path = "../../tests-rs/test_issue1118_prefix_json_escape.rs"]
+mod tests_issue1118_prefix_json_escape;
+
+#[cfg(test)]
+#[path = "../../tests-rs/test_issue1127_claim_spawn_inputs.rs"]
+mod tests_issue1127_claim_spawn_inputs;

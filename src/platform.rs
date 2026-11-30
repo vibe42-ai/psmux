@@ -3429,10 +3429,36 @@ pub mod mouse_inject {
     /// `u_char` = the plain char; for Ctrl+Alt: `u_char` = control character.
     /// Sends both key-down and key-up events for proper event pairing.
     pub fn send_modified_key_event(child_pid: u32, ch: char, ctrl: bool, alt: bool, shift: bool) -> bool {
+        const LEFT_ALT_PRESSED: u32 = 0x0002;
+        const LEFT_CTRL_PRESSED: u32 = 0x0008;
+        const SHIFT_PRESSED: u32 = 0x0010;
+
+        // Build control_key_state flags (matching Windows Terminal convention)
+        let mut flags: u32 = 0;
+        if ctrl { flags |= LEFT_CTRL_PRESSED; }
+        if alt  { flags |= LEFT_ALT_PRESSED; }
+        if shift { flags |= SHIFT_PRESSED; }
+
+        let base_char = if shift && !ctrl { ch.to_ascii_uppercase() } else { ch };
+        let u_char_value: u16 = if ctrl {
+            (base_char.to_ascii_lowercase() as u16) & 0x1F
+        } else {
+            let mut buf = [0u16; 2];
+            base_char.encode_utf16(&mut buf)[0]
+        };
+
+        debug_log(&format!("send_modified_key_event: pid={} char='{}' ctrl={} alt={} shift={}",
+            child_pid, ch, ctrl, alt, shift));
+        send_key_record(child_pid, char_to_vk(ch), u_char_value, flags)
+    }
+
+    /// Write one key press and its release, exactly as given, into the console
+    /// input buffer of `child_pid`'s console with WriteConsoleInputW.
+    pub fn send_key_record(child_pid: u32, vk: u16, u_char_value: u16, flags: u32) -> bool {
         let _console_guard = portable_pty::console_state_lock();
         unsafe {
             let had_console = GetConsoleWindow() != 0;
-            if !free_and_attach(child_pid, "send_modified_key_event") {
+            if !free_and_attach(child_pid, "send_key_record") {
                 if had_console { reattach_parent_console(); }
                 return false;
             }
@@ -3452,16 +3478,13 @@ pub mod mouse_inject {
             );
 
             if handle == INVALID_HANDLE || handle == 0 {
-                debug_log(&format!("send_modified_key_event: CreateFileW(CONIN$) FAILED"));
+                debug_log(&format!("send_key_record: CreateFileW(CONIN$) FAILED"));
                 detach_console();
                 if had_console { reattach_parent_console(); }
                 return false;
             }
 
             const KEY_EVENT: u16 = 0x0001;
-            const LEFT_ALT_PRESSED: u32 = 0x0002;
-            const LEFT_CTRL_PRESSED: u32 = 0x0008;
-            const SHIFT_PRESSED: u32 = 0x0010;
 
             #[repr(C)]
             #[derive(Copy, Clone)]
@@ -3481,21 +3504,6 @@ pub mod mouse_inject {
                 event: KEY_EVENT_RECORD,
             }
 
-            // Build control_key_state flags (matching Windows Terminal convention)
-            let mut flags: u32 = 0;
-            if ctrl { flags |= LEFT_CTRL_PRESSED; }
-            if alt  { flags |= LEFT_ALT_PRESSED; }
-            if shift { flags |= SHIFT_PRESSED; }
-
-            let base_char = if shift && !ctrl { ch.to_ascii_uppercase() } else { ch };
-            let u_char_value: u16 = if ctrl {
-                (base_char.to_ascii_lowercase() as u16) & 0x1F
-            } else {
-                let mut buf = [0u16; 2];
-                base_char.encode_utf16(&mut buf)[0]
-            };
-
-            let vk = char_to_vk(ch);
             let scan = vk_to_scan(vk);
 
             let records = [
@@ -3533,8 +3541,8 @@ pub mod mouse_inject {
                 &mut written,
             );
 
-            debug_log(&format!("send_modified_key_event: pid={} char='{}' ctrl={} alt={} shift={} vk=0x{:02X} scan=0x{:02X} u_char=0x{:04X} flags=0x{:04X} => ok={} written={}",
-                child_pid, ch, ctrl, alt, shift, vk, scan, u_char_value, flags, result != 0, written));
+            debug_log(&format!("send_key_record: pid={} vk=0x{:02X} scan=0x{:02X} u_char=0x{:04X} flags=0x{:04X} => ok={} written={}",
+                child_pid, vk, scan, u_char_value, flags, result != 0, written));
 
             CloseHandle(handle);
             detach_console();
@@ -3710,6 +3718,7 @@ pub mod mouse_inject {
     pub fn log_lost_reply(_pid: Option<u32>, _kind: &str, _len: usize) {}
     pub fn log_query_bound(_pane_id: usize, _bound: usize) {}
     pub fn send_modified_key_event(_pid: u32, _ch: char, _ctrl: bool, _alt: bool, _shift: bool) -> bool { false }
+    pub fn send_key_record(_pid: u32, _vk: u16, _u_char: u16, _flags: u32) -> bool { false }
     pub fn send_alt_key_event(_pid: u32, _ch: char) -> bool { false }
     pub fn send_modified_enter_event(_pid: u32, _ctrl: bool, _alt: bool, _shift: bool) -> bool { false }
     pub fn char_to_vk(_ch: char) -> u16 { 0 }
@@ -4608,21 +4617,71 @@ pub mod process_info {
 
     /// Get the executable name of a process by PID (e.g. "pwsh" or "vim").
     pub fn get_process_name(pid: u32) -> Option<String> {
+        process_name_by_handle(pid).ok()
+    }
+
+    /// `GetLastError` from `OpenProcess` for a PID that names no process at
+    /// all (ERROR_INVALID_PARAMETER). A PID the caller is merely refused
+    /// reports ERROR_ACCESS_DENIED (5) instead.
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+
+    /// [`get_process_name`] that also says why it failed: `Err` carries
+    /// `GetLastError` when `OpenProcess` itself failed, or 0 when the handle
+    /// opened but the image name could not be read.
+    ///
+    /// A process that has exited but whose process object is still held open
+    /// by someone else (antivirus inspecting a process that just ended is the
+    /// usual one) opens fine and then fails the image name query. It is gone
+    /// all the same, so it reports ERROR_INVALID_PARAMETER like a PID with no
+    /// object at all, which [`name_or_snapshot`] answers without a walk.
+    fn process_name_by_handle(pid: u32) -> Result<String, u32> {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetLastError() -> u32;
+            fn GetExitCodeProcess(h_process: isize, lp_exit_code: *mut u32) -> i32;
+        }
+        const STILL_ACTIVE: u32 = 259;
         unsafe {
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if h == 0 || h == -1 { return None; }
+            if h == 0 || h == -1 { return Err(GetLastError()); }
             let mut buf = [0u16; 1024];
             let mut size = buf.len() as u32;
             let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut size);
+            if ok == 0 {
+                let mut code = STILL_ACTIVE;
+                let exited = GetExitCodeProcess(h, &mut code) != 0 && code != STILL_ACTIVE;
+                CloseHandle(h);
+                return Err(if exited { ERROR_INVALID_PARAMETER } else { 0 });
+            }
             CloseHandle(h);
-            if ok == 0 { return None; }
             let full_path = OsString::from_wide(&buf[..size as usize])
                 .to_string_lossy()
                 .into_owned();
-            let name = std::path::Path::new(&full_path)
+            std::path::Path::new(&full_path)
                 .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())?;
-            Some(name)
+                .map(|s| s.to_string_lossy().into_owned())
+                .ok_or(0)
+        }
+    }
+
+    /// The decision half of [`get_process_name_or_snapshot`], with the
+    /// snapshot injected so a test can drive the #650 refusal.
+    ///
+    /// Only "no such process" skips the snapshot. ERROR_INVALID_PARAMETER is
+    /// what `OpenProcess` reports for a PID that is not in the process table,
+    /// and the table has nothing to add for it: the only thing a walk could
+    /// find there afterwards is a new process that reused the PID, which is
+    /// not the one asked about. Every other failure, ERROR_ACCESS_DENIED from
+    /// another Terminal Services session first among them, still asks the
+    /// table, exactly as before.
+    pub(crate) fn name_or_snapshot<S>(by_handle: Result<String, u32>, snapshot: S) -> Option<String>
+    where
+        S: FnOnce() -> Option<String>,
+    {
+        match by_handle {
+            Ok(name) => Some(name),
+            Err(ERROR_INVALID_PARAMETER) => None,
+            Err(_) => snapshot(),
         }
     }
 
@@ -4664,11 +4723,13 @@ pub mod process_info {
     /// teaching them to name a process they cannot open would make psmux MORE
     /// willing to kill, which is exactly the direction the BSOD in the kill
     /// guard's history came from. Only the liveness questions move.
+    ///
+    /// A PID that names no process at all skips the walk (see
+    /// [`name_or_snapshot`]): a crashed server's registry is the common reason
+    /// this is asked, and each walk cost 30 to 45 ms on a busy desktop, paid by
+    /// the next psmux command once per dead registry.
     pub fn get_process_name_or_snapshot(pid: u32) -> Option<String> {
-        if let Some(name) = get_process_name(pid) {
-            return Some(name);
-        }
-        process_name_from_snapshot(pid)
+        name_or_snapshot(process_name_by_handle(pid), || process_name_from_snapshot(pid))
     }
 
     /// Executable name of `pid` from a fresh process-table snapshot, with the
@@ -5248,6 +5309,43 @@ pub mod process_info {
         PinnedTable { prev }
     }
 
+    thread_local! {
+        /// Set while a `pin_on_first_walk` guard is alive: the first
+        /// `Duration::ZERO` walk on this thread is pinned for the rest of it.
+        static PIN_ON_FIRST_WALK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Restores the previous pin and lazy flag when dropped.
+    pub struct LazyPin {
+        prev_flag: bool,
+        prev_table: Option<ProcTable>,
+    }
+
+    impl Drop for LazyPin {
+        fn drop(&mut self) {
+            PIN_ON_FIRST_WALK.with(|f| f.set(self.prev_flag));
+            let prev = self.prev_table.take();
+            PINNED_TABLE.with(|p| *p.borrow_mut() = prev);
+        }
+    }
+
+    /// Like [`pin_fresh`], but the walk is only taken if something on this
+    /// thread actually asks for a fresh table before the guard drops, and then
+    /// only once.
+    ///
+    /// For the startup registry sweep, which runs before every psmux command:
+    /// most registries are answered by their process handle and never need the
+    /// table, so a sweep must not pay a walk up front, but the ones that do
+    /// (a live server in another Terminal Services session, #650) used to pay
+    /// one full walk EACH, 30 to 45 ms apiece on a busy desktop. One sweep is
+    /// a few milliseconds long, the same scale as one Ctrl+C decision, so one
+    /// table answering all of it is as fresh as the question needs.
+    pub fn pin_on_first_walk() -> LazyPin {
+        let prev_flag = PIN_ON_FIRST_WALK.with(|f| f.replace(true));
+        let prev_table = PINNED_TABLE.with(|p| p.borrow().clone());
+        LazyPin { prev_flag, prev_table }
+    }
+
     /// Re-walk the pinned table when it does not know one of `pids`.
     ///
     /// The console membership is enumerated after attaching, i.e. after the
@@ -5296,6 +5394,13 @@ pub mod process_info {
             // answered from the table that decision pinned; see `pin_fresh`.
             if let Some(table) = PINNED_TABLE.with(|p| p.borrow().clone()) {
                 return Some(table);
+            }
+            if PIN_ON_FIRST_WALK.with(|f| f.get()) {
+                let fresh = walk_process_table();
+                if let Some(table) = &fresh {
+                    PINNED_TABLE.with(|p| *p.borrow_mut() = Some(std::sync::Arc::clone(table)));
+                }
+                return fresh;
             }
         }
         if !max_age.is_zero() {
@@ -6025,12 +6130,18 @@ pub mod process_info {
     #[cfg(test)]
     #[path = "../../../tests-rs/test_issue807_wow64_cwd.rs"]
     mod tests_issue807_wow64_cwd;
+
+    #[cfg(test)]
+    #[path = "../../../tests-rs/test_dead_pid_name_lookup.rs"]
+    mod tests_dead_pid_name_lookup;
 }
 
 #[cfg(not(windows))]
 pub mod process_info {
     pub fn get_process_name(_pid: u32) -> Option<String> { None }
     pub fn get_process_name_or_snapshot(_pid: u32) -> Option<String> { None }
+    pub struct LazyPin;
+    pub fn pin_on_first_walk() -> LazyPin { LazyPin }
     pub fn get_process_cwd(_pid: u32) -> Option<String> { None }
     pub fn get_foreground_process_name(_pid: u32) -> Option<String> { None }
     pub fn get_deepest_foreground_process_name(_pid: u32) -> Option<String> { None }

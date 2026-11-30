@@ -119,6 +119,12 @@ set -g default-shell nu
 set -g default-shell wsl
 ```
 
+**Behaviour change:** a command string given to `split-window`, `new-window`,
+`respawn-pane` or `display-popup` now runs through `default-shell` when it is set, as in tmux. A binding written
+in PowerShell syntax needs `default-shell pwsh` or an explicit `pwsh -Command`. With
+`default-shell` unset nothing changes. See
+[multi-shell.md](multi-shell.md#behaviour-change-commands-run-through-default-shell).
+
 You can also launch a window with a specific command without changing the default:
 
 ```powershell
@@ -434,6 +440,9 @@ blinking both, rather than resetting the terminal to its own default. It asks
 the terminal at attach what it is drawing (DECRQSS for the shape, DECRQM for
 DEC private mode 12) and writes that back when the session ends. A terminal
 that will not answer gets the plain reset instead, which is where tmux stops.
+A program in a pane can ask psmux the same question, and it answers with the
+shape the program set, else with `cursor-style` (see Cursor Style Query in
+`compatibility.md`).
 
 `cursor-style` is the shape psmux asks for when you do want it to pick:
 
@@ -728,6 +737,8 @@ set -g alternate-screen off
 ```
 
 The flag lives in each pane's terminal parser, and psmux patches live panes and the warm pane when you change it, so the new value applies immediately without restarting anything.
+
+On Windows 10 (builds before 22000) the inbox `conhost.exe` keeps the switch to itself: it never passes DEC private mode 1049 on to psmux, it draws the program's alternate screen as an ordinary repaint, and it repaints the normal screen over it when the program leaves. psmux never sees the alternate screen there, so `#{alternate_on}` stays 0 and `alternate-screen off` has nothing to ignore: what the program drew does not stay in the scrollback either way. A console host that passes the switch on, an OpenConsole through `PSMUX_CONPTY_DIR`, behaves as on Windows 11 (see [The Console Host Seam](diagnostics.md#the-console-host-seam)).
 
 ### Session Groups
 
@@ -1339,7 +1350,9 @@ set -g @kill-descendants off
 
 Notes:
 
-- This only affects panes whose shell exits on its own. Explicit `kill-pane`, `kill-window`, and `kill-session` always terminate the pane's full process tree.
+- This only affects panes whose shell exits on its own. Explicit `kill-pane`, `kill-window`, `kill-session` and `kill-server` always terminate the pane's full process tree.
+- It works the same whatever the pane's shell is (Windows PowerShell, or pwsh from the Store or an MSI). Up to psmux 3.4.0 it only worked from the Store pwsh: from any other shell the background children were ended anyway.
+- When the server itself goes away without a clean shutdown (it crashes, or is ended with Task Manager), psmux cannot run any code, so each pane's process tree ends with it, like a tmux server's panes getting SIGHUP. A program a pane started with `Start-Process` is part of that tree from Windows PowerShell and from an MSI pwsh, whatever `@kill-descendants` says. From the Store pwsh it is not: Windows starts it outside the pane's process tree, so it keeps running. A program that has to outlive a crashed server should be started detached on purpose, for example as a scheduled task or a service.
 - With `remain-on-exit on` the pane is kept instead of pruned, so no sweep happens either way until the pane is actually closed.
 - Recognized off values: `off`, `0`, `false`, `no`. Anything else, including unset, keeps the sweep enabled.
 
@@ -1497,6 +1510,13 @@ An override tells psmux how many columns your terminal draws a character in;
 it does not change how the terminal draws it. Set a width your terminal does
 not use, and psmux and the terminal disagree about where the rest of the line
 begins.
+
+On Windows 10 (build 19045) the inbox console host that runs a pane lays the
+text out by its own widths first and ends each row it fills with CR LF, so
+there an override moves the cells but not the row breaks: 15 `U+4E2D`, two
+columns to that host, still break after 10 with `U+4E2D=1`. With
+`PSMUX_CONPTY_DIR` the pane runs on OpenConsole, which passes the text on as
+written.
 
 It is an array option, as in tmux, and each entry is an element with its own
 index, `codepoint-widths[N]`:

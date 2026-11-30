@@ -168,12 +168,15 @@ $QUERY = "[Console]::Write([char]27+'[>q')"
 # back.  The pwsh one liner above cannot read its own reply because the
 # console is in cooked mode.  The probe runs as the command of a window of its
 # own: it leaves the console in raw mode, so a shell it ran under would stop
-# taking typed commands.
+# taking typed commands.  The Windows 10 inbox conhost (build 19045) hands
+# psmux a query only when it next draws something, so there the probe writes a
+# letter after each query (see query_probe_child.cs).
+$PAINT = if ([Environment]::OSVersion.Version.Build -lt 22000) { " paint" } else { "" }
 function Invoke-ProbeIn([string]$ns, [string]$session) {
     $log = Join-Path $TMP ("probe_" + [guid]::NewGuid().ToString('N').Substring(0, 6) + ".txt")
     # $TMP has no spaces (a guid under the temp dir), so no quoting, the way
     # tests\test_issue597_xtversion_reply.ps1 starts the same probe.
-    & $PSMUX -L $ns new-window -d -t $session "$PROBE $log 900" 2>&1 | Out-Null
+    & $PSMUX -L $ns new-window -d -t $session "$PROBE $log 900$PAINT" 2>&1 | Out-Null
     $deadline = [DateTime]::Now.AddSeconds(30)
     while ([DateTime]::Now -lt $deadline -and -not (Test-Path $log)) { Start-Sleep -Milliseconds 200 }
     Start-Sleep -Milliseconds 300
@@ -232,10 +235,14 @@ Check (Test-XtReply $xt2) "an injection still works from the console-less server
 & $PSMUX -L $NS send-keys -t $sp "clear" Enter
 Start-Sleep -Milliseconds 800
 & $PSMUX -L $NS send-keys -t $sp "ping -t 127.0.0.1" Enter
-$pinging = Wait-Capture $NS $sp 'Reply from 127\.0\.0\.1' 8000
+# ping's text follows the system language (a Japanese Windows prints neither
+# "Reply from" nor "Control-C"), so these look for TTL= on each reply, which
+# the typed command line does not have, and, once ping has stopped, a prompt
+# after the replies.
+$pinging = Wait-Capture $NS $sp 'TTL=\d+' 8000
 Start-Sleep -Milliseconds 1000
 & $PSMUX -L $NS send-keys -t $sp C-c
-$c = Wait-Capture $NS $sp 'Control-C|Ping statistics' 8000
+$c = Wait-Capture $NS $sp 'TTL=\d+[\s\S]*\nPS [A-Z]:\\[^\n]*>' 8000
 Check ($pinging -and $c) "send-keys C-c interrupts ping in a pane" "ping was not interrupted by C-c (pinging=$([bool]$pinging))"
 $rs = (& $PSMUX -L $NS run-shell -t t1 "cmd /c echo RS761" 2>&1) -join ' '
 Check ($rs -match 'RS761') "run-shell output comes back: $rs" "run-shell output missing: $rs"

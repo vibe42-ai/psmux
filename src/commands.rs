@@ -800,7 +800,7 @@ fn show_output_popup(app: &mut AppState, title: &str, output: String) {
         process: None,
         width: width.min(120),
         height,
-        close_on_exit: false,
+        close: Default::default(),
         popup_pane: None,
         scroll_offset: 0,
     };
@@ -3743,7 +3743,6 @@ fn execute_unaliased_command(app: &mut AppState, cmd: &str) -> io::Result<()> {
                     return Ok(());
                 }
             };
-            let close_on_exit = req.close_on_exit > 0;
             // Resolve percentage dimensions against the window area the
             // server knows, else the local terminal (#154).
             let area = if app.last_window_area.width > 0 && app.last_window_area.height > 0 {
@@ -3752,7 +3751,7 @@ fn execute_unaliased_command(app: &mut AppState, cmd: &str) -> io::Result<()> {
                 crossterm::terminal::size().unwrap_or((120, 40))
             };
             let session_name = if app.session_name.is_empty() { "1".to_string() } else { app.session_name.clone() };
-            crate::popup::open_display_popup(app, req, area, close_on_exit, false, &session_name);
+            crate::popup::open_display_popup(app, req, area, false, &session_name);
         }
         "resize-pane" | "resizep" => {
             if parts.iter().any(|p| *p == "-Z") {
@@ -4217,6 +4216,9 @@ fn execute_unaliased_command(app: &mut AppState, cmd: &str) -> io::Result<()> {
                         fresh.screen_mut().set_pane_colours(parser.screen().pane_colours().cloned());
                         fresh.screen_mut().set_scroll_on_clear(parser.screen().scroll_on_clear());
                         fresh.screen_mut().keep_colours(parser.screen());
+                        // tmux clears only the history, so the cursor style
+                        // the program set stays.
+                        fresh.screen_mut().keep_cursor_style(parser.screen());
                         *parser = fresh;
                     }
                 }
@@ -5369,6 +5371,10 @@ mod tests_pane_content_box_drawing;
 mod tests_copy_line_numbers_render;
 
 #[cfg(test)]
+#[path = "../tests-rs/test_copy_cursor_past_end_render.rs"]
+mod tests_copy_cursor_past_end_render;
+
+#[cfg(test)]
 #[path = "../tests-rs/test_floating_render.rs"]
 mod tests_floating_render;
 
@@ -5487,3 +5493,7 @@ mod tests_run_shell_store_fallback;
 #[cfg(test)]
 #[path = "../tests-rs/test_clipboard_paste_hold.rs"]
 mod tests_clipboard_paste_hold;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue1080_bind_key_attached_table.rs"]
+mod tests_issue1080_bind_key_attached_table;

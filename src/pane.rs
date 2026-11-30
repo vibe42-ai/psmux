@@ -1074,8 +1074,23 @@ pub(crate) fn rehome_command(dir: &str, syntax: RehomeSyntax) -> String {
 /// [`rehome_syntax_for_shell`] from the effective `default-shell`); typing the
 /// wrong dialect leaves stray text on screen and the pane in the wrong
 /// directory (#600).
+/// The directory a claimed spare moves to for a requested `-c` directory.
+///
+/// A directory the pane cannot enter (it does not exist, or it is a UNC
+/// path) goes to the home directory, exactly as a cold spawn resolves it
+/// ([`crate::util::usable_start_dir`]) and as tmux does (spawn.c falls back
+/// to $HOME when the chdir fails). The spare used to be sent a `cd` to the
+/// missing directory, which failed, so the pane stayed wherever the pool had
+/// started it: the server's own working directory. `None` (home unusable
+/// too) leaves the spare where it is, as a cold spawn then sets no directory.
+pub(crate) fn rehome_target(dir: &str) -> Option<String> {
+    crate::util::usable_start_dir(dir).map(|p| p.to_string_lossy().into_owned())
+}
+
 pub(crate) fn silent_rehome(pane: &mut Pane, dir: &str, syntax: RehomeSyntax) {
     use std::io::Write as _;
+    let Some(target) = rehome_target(dir) else { return };
+    let dir: &str = &target;
     let cd_cmd = rehome_command(dir, syntax);
     // Remember where the pane was ASKED to be, and where its process actually
     // is right now, which is wherever the pool spawned it, i.e. the server's
@@ -1313,7 +1328,7 @@ pub fn create_window_with_env(pty_system: &dyn portable_pty::PtySystem, app: &mu
     // Expand format variables like #{pane_current_path} at spawn time (#111).
     let expanded_shell = crate::format::expand_format(&app.default_shell, app);
     let mut shell_cmd = if command.is_some() {
-        build_command(command, app.env_shim, app.allow_predictions)
+        build_command_in(command, command_shell_for(&expanded_shell).as_deref(), app.env_shim, app.allow_predictions)
     } else if !expanded_shell.is_empty() {
         build_default_shell(&expanded_shell, app.env_shim, app.allow_predictions)
     } else {
@@ -1959,7 +1974,7 @@ pub fn spawn_warm_pane_from(pty_system: &dyn portable_pty::PtySystem, p: &WarmSp
     let t_openpty = t0.elapsed();
     let mut shell_cmd = match &p.boot {
         BootCommand::Raw(args) => build_raw_command(args),
-        BootCommand::Command(c) => build_command(Some(c.as_str()), p.env_shim, p.allow_predictions),
+        BootCommand::Command(c) => build_command_in(Some(c.as_str()), command_shell_for(&p.expanded_shell).as_deref(), p.env_shim, p.allow_predictions),
         BootCommand::DefaultShell => if !p.expanded_shell.is_empty() {
             build_default_shell(&p.expanded_shell, p.env_shim, p.allow_predictions)
         } else {
@@ -2033,9 +2048,11 @@ pub fn spawn_warm_pane_from(pty_system: &dyn portable_pty::PtySystem, p: &WarmSp
     // operating system's share of `proc`; see portable_pty::last_spawn_create_us
     // for why a surge has to be judged on what is left.
     crate::warm_trace!(
-        "pool: spawned spare pane={} pid={:?} in {:.1}ms (pty {:.1}ms, proc {:.1}ms, console wait {:.1}ms, in CreateProcessW {:.1}ms)",
+        "pool: spawned spare pane={} pid={:?} env_shim={} boot={} in {:.1}ms (pty {:.1}ms, proc {:.1}ms, console wait {:.1}ms, in CreateProcessW {:.1}ms)",
         pane_id,
         child_pid,
+        p.env_shim,
+        p.boot != BootCommand::DefaultShell,
         t0.elapsed().as_micros() as f64 / 1000.0,
         t_openpty.as_micros() as f64 / 1000.0,
         t_spawn.as_micros() as f64 / 1000.0,
@@ -2452,7 +2469,7 @@ pub fn split_active_placed(app: &mut AppState, kind: LayoutKind, command: Option
     // Expand format variables like #{pane_current_path} at spawn time (#111).
     let expanded_shell = crate::format::expand_format(&app.default_shell, app);
     let mut shell_cmd = if command.is_some() {
-        build_command(command, app.env_shim, app.allow_predictions)
+        build_command_in(command, command_shell_for(&expanded_shell).as_deref(), app.env_shim, app.allow_predictions)
     } else if !expanded_shell.is_empty() {
         build_default_shell(&expanded_shell, app.env_shim, app.allow_predictions)
     } else {
@@ -3639,7 +3656,7 @@ fn render_launch_for_shell(shell_path: &str, argv: &[String]) -> String {
 /// written in that shell's syntax, with the `env` and `cd` parts applied on
 /// the builder rather than left in the text for the shell to choke on.
 #[cfg(windows)]
-fn build_launch_command(line: &LaunchLine, env_shim: bool, allow_predictions: bool) -> CommandBuilder {
+fn build_launch_command(line: &LaunchLine, shell: Option<&str>, env_shim: bool, allow_predictions: bool) -> CommandBuilder {
     let apply = |builder: &mut CommandBuilder| {
         if let Some(dir) = line.cwd.as_deref() {
             if std::path::Path::new(dir).is_dir() {
@@ -3653,11 +3670,11 @@ fn build_launch_command(line: &LaunchLine, env_shim: bool, allow_predictions: bo
         && launch_argv_is_plain(&line.argv)
         && launch_program_spawnable(&line.argv[0])
     {
-        let mut builder = build_argv_command(&line.argv, env_shim, allow_predictions);
+        let mut builder = build_argv_command_in(&line.argv, shell, env_shim, allow_predictions);
         apply(&mut builder);
         return builder;
     }
-    let shell = cached_shell().map(|s| s.to_string()).unwrap_or_else(|| "pwsh.exe".to_string());
+    let shell = shell.map(|s| s.to_string()).unwrap_or_else(|| "pwsh.exe".to_string());
     let text = render_launch_for_shell(&shell, &line.argv);
     let mut builder = CommandBuilder::new(&shell);
     if let Ok(dir) = std::env::current_dir() { builder.cwd(dir); }
@@ -3828,7 +3845,114 @@ fn bare_program_image(token: &str) -> Option<String> {
     Some(resolved)
 }
 
+/// The `cat` placeholder blocker in PowerShell: drain stdin until EOF, then
+/// sleep forever (#580).
+pub(crate) const POWERSHELL_CAT_BLOCKER: &str =
+    "$__psmux_in=[Console]::In; while($__psmux_in.Read() -ge 0){}; Start-Sleep -Seconds 2147483";
+/// A POSIX shell runs the real `cat`, as tmux does (`$SHELL -c cat`), so the
+/// placeholder echoes and blocks exactly like tmux's. The #580 substitution
+/// exists only for PowerShell's `Get-Content` alias and for CreateProcessW
+/// finding no `cat`; neither applies here. Only when the shell cannot find a
+/// `cat` (a bare MSYS bash without usr\bin on PATH) does it fall back to a
+/// builtin read loop.
+pub(crate) const POSIX_CAT_BLOCKER: &str =
+    "if command -v cat >/dev/null 2>&1; then exec cat; fi; while read -r _psmux_l; do :; done; exec sleep 2147483";
+/// The same for fish, in its own syntax.
+pub(crate) const FISH_CAT_BLOCKER: &str =
+    "if command -q cat; exec cat; end; while read -l _psmux_l; end; exec sleep 2147483";
+
+/// How the `cat` placeholder is started for a given default shell (#1115).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CatBlocker {
+    /// The pane shell is PowerShell: run this script through it as before.
+    PaneShell(&'static str),
+    /// The pane shell is a POSIX style shell: run `<shell> -c <script>`,
+    /// which execs the real `cat` (tmux parity).
+    PosixShell(&'static str),
+    /// cmd.exe or any other shell that cannot express a blocker: start
+    /// PowerShell itself with the PowerShell blocker.
+    PowerShellDirect,
+}
+
+/// Pick the `cat` blocker for the shell `build_command` would use. `None`
+/// is the no shell fallback, which is pwsh.exe.
+pub(crate) fn cat_blocker_for_shell(shell: Option<&str>) -> CatBlocker {
+    let Some(path) = shell else { return CatBlocker::PaneShell(POWERSHELL_CAT_BLOCKER) };
+    // The same classification the shell route below uses for `-c`.
+    let stem = std::path::Path::new(path.trim().trim_matches('"'))
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match stem.as_str() {
+        "pwsh" | "powershell" => CatBlocker::PaneShell(POWERSHELL_CAT_BLOCKER),
+        "fish" => CatBlocker::PosixShell(FISH_CAT_BLOCKER),
+        "bash" | "sh" | "zsh" | "dash" | "ash" | "ksh" | "mksh" => {
+            CatBlocker::PosixShell(POSIX_CAT_BLOCKER)
+        }
+        _ => CatBlocker::PowerShellDirect,
+    }
+}
+
+/// The environment every pane gets, for the blocker builders.
+#[cfg(windows)]
+fn apply_blocker_env(builder: &mut CommandBuilder, cwd: Option<&std::path::Path>) {
+    if let Some(dir) = cwd { builder.cwd(dir); }
+    apply_bare_env_if_set(builder);
+    builder.env("TERM", "xterm-256color");
+    builder.env("COLORTERM", "truecolor");
+    builder.env("PSMUX_SESSION", "1");
+}
+
+/// A PowerShell to run the blocker when the pane shell is not one: pwsh, then
+/// Windows PowerShell (never a Store pwsh where that cannot start).
+#[cfg(windows)]
+fn blocker_powershell() -> String {
+    let store_unusable = store_shell_unusable();
+    for name in ["pwsh", "powershell"] {
+        if let Ok(p) = which::which(name) {
+            let p = p.to_string_lossy().into_owned();
+            if !(is_store_shell_path(&p) && store_unusable) {
+                return p;
+            }
+        }
+    }
+    "powershell.exe".to_string()
+}
+
 pub fn build_command(command: Option<&str>, env_shim: bool, allow_predictions: bool) -> CommandBuilder {
+    build_command_in(command, None, env_shim, allow_predictions)
+}
+
+/// The program a configured `default-shell` names, resolved the way an
+/// interactive default-shell pane resolves it ([`build_default_shell`]), for
+/// running a pane COMMAND through it. tmux runs every command string through
+/// `default-shell -c` (spawn.c); psmux used the SHELL variable for commands
+/// even when default-shell named another shell, so `set -g default-shell cmd`
+/// gave cmd panes but pwsh commands.
+///
+/// `None` when default-shell is unset (empty) or names nothing that exists:
+/// then the command keeps the shell it always had ([`cached_shell`]).
+pub fn command_shell_for(default_shell: &str) -> Option<String> {
+    let value = default_shell.trim();
+    if value.is_empty() { return None; }
+    let (program, _args) = resolve_shell_program(value);
+    let program = remap_git_bash_launcher(program);
+    let resolved = cached_which(&program);
+    if !std::path::Path::new(&resolved).is_file() { return None; }
+    // A Store packaged shell cannot start under SSH or in session 0 (#924);
+    // cached_shell already degrades to classic PowerShell there, so keep that
+    // rather than fail every command spawn.
+    if is_store_shell_path(&resolved) && store_shell_unusable() { return None; }
+    Some(resolved)
+}
+
+/// [`build_command`] with the shell that runs a command string named:
+/// `Some` for a configured default-shell (see [`command_shell_for`]), `None`
+/// for the pane shell psmux has always picked (SHELL, then the
+/// pwsh > powershell > cmd walk).
+pub fn build_command_in(command: Option<&str>, shell: Option<&str>, env_shim: bool, allow_predictions: bool) -> CommandBuilder {
+    let shell: Option<&str> = shell.or_else(|| cached_shell());
     // Capture CWD early — portable_pty on Windows defaults to USERPROFILE
     // (home dir) when no cwd is set on CommandBuilder, so we must set it
     // explicitly to honour the caller's working directory.
@@ -3842,10 +3966,30 @@ pub fn build_command(command: Option<&str>, env_shim: bool, allow_predictions: b
     // and discard stdin until EOF, then sleep forever (a ConPTY pane's stdin
     // never reaches EOF while the pane lives, so this blocks exactly like
     // `cat > /dev/null`). `respawn-pane -k` replaces it just like tmux.
+    //
+    // The blocker has to be written in the language of the shell that runs
+    // it (#1115): with SHELL set to Git Bash or cmd.exe the PowerShell blocker
+    // was a syntax error and the placeholder died before `respawn-pane -k`
+    // could reach it.
     #[cfg(windows)]
     let command: Option<&str> = match command {
         Some(c) if matches!(c.trim(), "cat" | "cat -") => {
-            Some("$__psmux_in=[Console]::In; while($__psmux_in.Read() -ge 0){}; Start-Sleep -Seconds 2147483")
+            match cat_blocker_for_shell(shell) {
+                // Unchanged default route: the pane's PowerShell runs it.
+                CatBlocker::PaneShell(script) => Some(script),
+                CatBlocker::PosixShell(script) => {
+                    let mut builder = CommandBuilder::new(shell.unwrap_or("sh"));
+                    apply_blocker_env(&mut builder, cwd.as_deref());
+                    builder.args(["-c", script]);
+                    return builder;
+                }
+                CatBlocker::PowerShellDirect => {
+                    let mut builder = CommandBuilder::new(blocker_powershell());
+                    apply_blocker_env(&mut builder, cwd.as_deref());
+                    builder.args(["-NoLogo", "-NoProfile", "-Command", POWERSHELL_CAT_BLOCKER]);
+                    return builder;
+                }
+            }
         }
         other => other,
     };
@@ -3853,7 +3997,7 @@ pub fn build_command(command: Option<&str>, env_shim: bool, allow_predictions: b
     // K=V...] prog args`, in the string or the `--` argv form.
     #[cfg(windows)]
     if let Some(line) = command.and_then(parse_launch_line) {
-        return build_launch_command(&line, env_shim, allow_predictions);
+        return build_launch_command(&line, shell, env_shim, allow_predictions);
     }
     // tmux parity (#582): an explicit `-- prog args...` argv with more than
     // one token is exec'd DIRECTLY (tmux spawn.c execvp), never routed
@@ -3913,12 +4057,12 @@ pub fn build_command(command: Option<&str>, env_shim: bool, allow_predictions: b
     #[cfg(windows)]
     if let Some(c) = command {
         if matches!(c.trim(), "cat" | "cat -") {
-            return build_command(Some(c.trim()), env_shim, allow_predictions);
+            return build_command_in(Some(c.trim()), shell, env_shim, allow_predictions);
         }
     }
     #[cfg(windows)]
     if let Some(tokens) = raw_argv {
-        return build_argv_command(&tokens, env_shim, allow_predictions);
+        return build_argv_command_in(&tokens, shell, env_shim, allow_predictions);
     }
     if let Some(cmd) = command {
         // On Windows, detect `/bin/bash -c '...'` wrappers used by tools like
@@ -4000,7 +4144,7 @@ pub fn build_command(command: Option<&str>, env_shim: bool, allow_predictions: b
             }
         }
 
-        let shell = cached_shell().map(|s| s.to_string());
+        let shell = shell.map(|s| s.to_string());
 
         match shell {
             Some(path) => {
@@ -4021,6 +4165,8 @@ pub fn build_command(command: Option<&str>, env_shim: bool, allow_predictions: b
                     builder.args(["-NoLogo", "-Command", &cmd]);
                 } else if matches!(stem.as_str(), "bash" | "sh" | "zsh" | "fish" | "dash" | "ash") {
                     builder.args(["-c", &cmd]);
+                } else if stem == "cmd" {
+                    cmd_line_args(&mut builder, &cmd);
                 } else {
                     builder.args(["/C", &cmd]);
                 }
@@ -4040,7 +4186,7 @@ pub fn build_command(command: Option<&str>, env_shim: bool, allow_predictions: b
             }
         }
     } else {
-        let shell = cached_shell().map(|s| s.to_string());
+        let shell = shell.map(|s| s.to_string());
         // PSReadLine v2.2.6+ enables PredictionSource HistoryAndPlugin by default.
         // Predictions cause display corruption in terminal multiplexers because
         // PSReadLine's VT rendering races with ConPTY output capture.
@@ -4280,6 +4426,22 @@ pub fn build_raw_command(raw_args: &[String]) -> CommandBuilder {
     build_argv_command(raw_args, true, false)
 }
 
+/// Hand a command string to cmd.exe the way cmd reads it: `/S /C "<line>"`
+/// written into the command line verbatim. cmd parses its own command line;
+/// as an ordinary argument the line got CommandLineToArgvW `\"` escapes that
+/// cmd reads literally, so any quote in it broke the command (`type "C:\a b"`
+/// failed with "The filename, directory name, or volume label syntax is
+/// incorrect"). `/S` makes cmd drop exactly the outer pair of quotes, so
+/// what runs is the line as written, `%VAR%` expansion included. A line
+/// without quotes reaches cmd the same as the old `/C "<line>"`.
+#[cfg(windows)]
+pub(crate) fn cmd_line_args(builder: &mut CommandBuilder, line: &str) {
+    // A line break ends a cmd command line.
+    let line = line.replace(['\r', '\n'], " ");
+    builder.args(["/S", "/C"]);
+    builder.raw_arg_tail(format!("\"{line}\""));
+}
+
 /// The variable a batch script's command line rides in to cmd.exe (#794).
 #[cfg(windows)]
 pub const BATCH_LINE_ENV: &str = "PSMUX_BATCH_LINE";
@@ -4301,6 +4463,14 @@ pub const BATCH_LINE_ENV: &str = "PSMUX_BATCH_LINE";
 /// Such a script gets a command line written for cmd (see
 /// [`batch_command_line`]) and cmd.exe is started to run it.
 pub fn build_argv_command(tokens: &[String], env_shim: bool, allow_predictions: bool) -> CommandBuilder {
+    build_argv_command_in(tokens, None, env_shim, allow_predictions)
+}
+
+/// [`build_argv_command`] with the shell a `cat` placeholder is written for
+/// (see [`build_command_in`]); a plain argv never runs through a shell.
+pub fn build_argv_command_in(tokens: &[String], shell: Option<&str>, env_shim: bool, allow_predictions: bool) -> CommandBuilder {
+    #[cfg(not(windows))]
+    let _ = shell;
     // tmux blocker idiom (issue #580): `-- cat` / `-- cat -` is how Claude
     // Code's teammate backend creates its placeholder panes. A literal `cat`
     // fails CreateProcessW, so it gets the stdin-draining blocker that the
@@ -4313,7 +4483,7 @@ pub fn build_argv_command(tokens: &[String], env_shim: bool, allow_predictions: 
             _ => false,
         };
         if blocker {
-            return build_command(Some("cat"), env_shim, allow_predictions);
+            return build_command_in(Some("cat"), shell, env_shim, allow_predictions);
         }
     }
     let cwd = std::env::current_dir().ok();
@@ -4637,6 +4807,25 @@ pub fn xtversion_reply() -> String {
         .unwrap_or_else(|| "tmux".to_string());
     format!("\x1bP>|{} {}\x1b\\", name.trim(), crate::types::VERSION)
 }
+
+/// The DECRQSS reply for the cursor style: the style the program set with
+/// DECSCUSR, else the `cursor-style` option's, 0 to 6, as tmux picks it
+/// (`input_handle_decrqss`, input.c:2571-2602 at tag 3.8).
+///
+/// The form is the VT510's DECRPSS, `DCS 1 $ r Ps SP q ST`: the setting is
+/// "all the characters in the control function, except the CSI", which for
+/// `CSI 2 SP q` is `2 SP q`. tmux writes `DCS 1 $ r SP q Ps SP q ST`
+/// (input.c:2609), the query's own `SP q` before the number, which a reader
+/// of the standard form, psmux's own `parse_decrqss_cursor_style` among them,
+/// takes for an empty number, so for 0.
+pub(crate) fn cursor_style_reply(style: u8) -> String {
+    let ps = if style == 0 { crate::rendering::configured_cursor_code() } else { style };
+    format!("\x1bP1$r{ps} q\x1b\\")
+}
+
+/// The DECRQSS reply for any other setting, which tmux does not report:
+/// `DCS 0 $ r ST` (input.c:2612-2615 at tag 3.8).
+pub(crate) const UNKNOWN_SETTING_REPLY: &str = "\x1bP0$r\x1b\\";
 
 // ─── Issue #597: DA1, DA2, DSR and DECRQM, answered by psmux like tmux ───
 //
@@ -4987,6 +5176,18 @@ pub(crate) fn pane_replies(
             DeviceQuery::Xtversion => Some(PaneReply {
                 text: xtversion_reply(),
                 fallback: ReplyFallback::Lost("XTVERSION"),
+                console_host: false,
+            }),
+            // A DCS reply written to the pane's input pipe loses its body
+            // (#597), so a failed injection loses it, as XTVERSION's does.
+            DeviceQuery::CursorStyle { style } => Some(PaneReply {
+                text: cursor_style_reply(style),
+                fallback: ReplyFallback::Lost("DECRQSS"),
+                console_host: false,
+            }),
+            DeviceQuery::UnknownSetting => Some(PaneReply {
+                text: UNKNOWN_SETTING_REPLY.to_string(),
+                fallback: ReplyFallback::Lost("DECRQSS"),
                 console_host: false,
             }),
             DeviceQuery::ColourScheme => colour(Some(scheme_reply(colours)), COLOR_QUERY_SCHEME),
@@ -5821,6 +6022,10 @@ mod tests_issue841_winops_replies;
 mod test_graphics_attribute_replies;
 
 #[cfg(test)]
+#[path = "../tests-rs/test_decrqss_replies.rs"]
+mod test_decrqss_replies;
+
+#[cfg(test)]
 #[path = "../tests-rs/test_issue399_env_prefix.rs"]
 mod test_issue399_env_prefix;
 
@@ -6079,3 +6284,12 @@ mod test_issue794_argv_metachars;
 #[cfg(test)]
 #[path = "../tests-rs/test_issue924_store_shell_session0.rs"]
 mod test_issue924_store_shell_session0;
+#[cfg(test)]
+#[path = "../tests-rs/test_issue1115_cat_blocker_shell.rs"]
+mod test_issue1115_cat_blocker_shell;
+#[cfg(test)]
+#[path = "../tests-rs/test_default_shell_runs_commands.rs"]
+mod test_default_shell_runs_commands;
+#[cfg(test)]
+#[path = "../tests-rs/test_rehome_missing_dir_home.rs"]
+mod test_rehome_missing_dir_home;

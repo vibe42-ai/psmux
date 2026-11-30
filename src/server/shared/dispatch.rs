@@ -210,7 +210,7 @@ pub(crate) fn dispatch(
                         let cmdstr = cmd.clone().unwrap_or_default();
                         let sd = start_dir.clone().map(|d| expand_format(&d, &app)).filter(|d| !d.is_empty());
                         let pane_id = app.next_pane_id;
-                        if let Some(mut pane) = crate::popup::create_popup_pane(&cmdstr, sd.as_deref(), inner_h, inner_w, pane_id, &app.session_name, &app.environment, &app.env_scopes.child_removals(&app.environment), app.host_colors.as_ref()) {
+                        if let Some(mut pane) = crate::popup::create_popup_pane(&cmdstr, sd.as_deref(), inner_h, inner_w, pane_id, &app.session_name, &app.environment, &app.env_scopes.child_removals(&app.environment), app.host_colors.as_ref(), &expand_format(&app.default_shell, &app)) {
                             app.next_pane_id += 1;
                             let t = title.clone().unwrap_or_default();
                             if !t.is_empty() { pane.title = t.clone(); pane.title_locked = true; }
@@ -874,6 +874,15 @@ pub(crate) fn dispatch(
                                 }
                             }
 
+                            // Issue #1095: the record of a key whose legacy byte
+                            // the host would misread (see server/mod.rs).
+                            #[cfg(windows)]
+                            if matches!(app.mode, Mode::Passthrough)
+                                && crate::input::write_key_record_to_active(&mut app, key)
+                            {
+                                continue;
+                            }
+
                             match key_upper.as_str() {
                                 "ENTER" => send_text_to_active(&mut app, "\r")?,
                                 "TAB" => send_text_to_active(&mut app, "\t")?,
@@ -1014,13 +1023,8 @@ pub(crate) fn dispatch(
                                                     // tmux's control byte.
                                                     send_text_to_active(&mut app, &String::from(ctrl as char))?;
                                                 } else {
-                                                    let vk = crate::platform::mouse_inject::char_to_vk(c);
-                                                    let scan = crate::platform::mouse_inject::vk_to_scan(vk);
-                                                    let u_char = (c.to_ascii_lowercase() as u16) & 0x1F;
-                                                    const LEFT_CTRL_PRESSED: u32 = 0x0008;
-                                                    let seq = crate::input::win32_input_key_seq(
-                                                        vk, scan, u_char, LEFT_CTRL_PRESSED,
-                                                    );
+                                                    let seq = crate::input::ctrl_letter_win32_seq(c)
+                                                        .unwrap_or_else(|| String::from(ctrl as char));
                                                     send_text_to_active(&mut app, &seq)?;
                                                     // Writing this LATCHES the receiving ConPTY into
                                                     // win32 input mode for good: conhost stops
@@ -2586,6 +2590,9 @@ pub(crate) fn dispatch(
                         let old_path = app.windows[app.active_idx].active_path.clone();
                         if pane_is_id {
                             switch_with_copy_save(&mut app, |app| { focus_pane_by_id(app, p); });
+                            // A floating pane comes to the front (cmd-select-pane.c:282,
+                            // window_redraw_active_switch).
+                            crate::tree::raise_floating_by_id(&mut app, p);
                         } else if let Some(pos) = p.checked_sub(app.pane_base_index_of(app.active_idx)) {
                             switch_with_copy_save(&mut app, |app| { focus_pane_by_index(app, pos); });
                         }
@@ -2743,7 +2750,7 @@ pub(crate) fn dispatch(
                         process: None,
                         width: width.min(120),
                         height,
-                        close_on_exit: false,
+                        close: Default::default(),
                         popup_pane: None,
                         scroll_offset: 0,
                     };

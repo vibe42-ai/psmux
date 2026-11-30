@@ -523,6 +523,39 @@ pub fn conpty_needs_mouse_record_bypass() -> bool {
     windows_build_number().map_or(false, |b| b < CONPTY_MOUSE_MIN_BUILD)
 }
 
+/// Does the pane's console host drop the SGR mouse report psmux writes into
+/// the pane's input pipe? (#1092)
+///
+/// [`conpty_needs_mouse_record_bypass`] answers from the build number, which
+/// describes the inbox conhost only. A pane opened on the console host the
+/// user pointed `PSMUX_CONPTY_DIR` at (OpenConsole) gets the pipe report on any
+/// build, and with the app's VT input off that host turns it into a record
+/// itself, as a current inbox conhost does. The record psmux injects on those
+/// builds is then a second copy: on 19045 with OpenConsole 1.24, a record
+/// reader got 3 notches as 6 wheel records, 1 click as 2 presses and 2
+/// releases, and 1 drag as 2 presses and 16 moves for 8 steps. With VT input
+/// on the host hands the report over as text, so the record stays the app's
+/// only copy there, and the channel itself is unchanged.
+pub fn pane_host_drops_mouse_report() -> bool {
+    host_drops_mouse_report(windows_build_number(), pane_host_is_supplied())
+}
+
+/// [`pane_host_drops_mouse_report`] with its two facts supplied, so the table
+/// can be pinned by unit tests on any host.
+pub fn host_drops_mouse_report(build: Option<u32>, supplied_host: bool) -> bool {
+    !supplied_host && build.is_some_and(|b| b < CONPTY_MOUSE_MIN_BUILD)
+}
+
+#[cfg(windows)]
+fn pane_host_is_supplied() -> bool {
+    crate::input::pane_host_is_supplied()
+}
+
+#[cfg(not(windows))]
+fn pane_host_is_supplied() -> bool {
+    false
+}
+
 /// Server-wide last-resort override for the #598 wheel gate (issue #613,
 /// the shape proposed by PR #614).
 ///
@@ -1080,7 +1113,7 @@ pub mod frame_wake {
     }
 
     /// The waitable console input handle, for the #742 record tap
-    /// (`console_tap::take_head`), which peeks the same buffer crossterm reads.
+    /// and the batched reader (`console_reader`), which read the same buffer.
     pub fn conin() -> Option<*mut c_void> {
         conin_handle()
     }
@@ -1225,15 +1258,15 @@ impl InputSource {
                     // frame that lands mid-wait is picked up on the event
                     // rather than when this interval happens to expire.
                     //
-                    // Every read on this route is a one record
-                    // `next_queued()`, never a `poll` with a timeout: crossterm
-                    // reads records in a loop until one yields an event, and
-                    // the #742 tap has to see each record at the head of the
-                    // buffer before crossterm does.
+                    // Every read on this route is a `next_queued()`, never a
+                    // crossterm `poll` with a timeout: the records are read in
+                    // batches and decoded by console_reader (issue #766).
                     #[cfg(windows)]
                     let wait_ms = wait.as_millis().min(u32::MAX as u128) as u32;
+                    // Records already read in a batch (console_reader) do not
+                    // signal the console handle: hand them out before waiting.
                     #[cfg(windows)]
-                    let ready = match frame_wake::wait(wait_ms) {
+                    let ready = if crate::console_reader::has_queued() { Some(next_queued()?) } else { match frame_wake::wait(wait_ms) {
                         // #658: a frame wake returns to the caller without
                         // reading console input, so it jumps over the
                         // `esc.expire()` at the foot of this loop - and that
@@ -1255,7 +1288,7 @@ impl InputSource {
                             Some(false) => Some(None),
                             None => None,
                         },
-                    };
+                    } };
                     #[cfg(not(windows))]
                     let ready: Option<Option<Event>> = None;
                     let ready = match ready {
@@ -1340,21 +1373,23 @@ fn pull_queued() -> Option<Event> {
 }
 
 /// One event if the console has already delivered it, `None` the instant it
-/// has not, reading at most one record.
+/// has not.
 ///
-/// On Windows the #742 tap goes first: when the record at the head of the
-/// console input buffer is one crossterm 0.29 would lose or misread (a UTF-16
-/// surrogate half, a control character with no virtual key, an Alt code
-/// character, or a lowercase ASCII letter with the AltGr signature, which is
-/// normalized to the plain letter), psmux consumes and decodes it itself.
-/// Otherwise `poll(Duration::ZERO)` hands crossterm exactly that one record,
-/// since with a zero timeout crossterm's reader stops after a single
-/// `ReadConsoleInputW` whether or not it produced an event.
+/// On Windows every queued record is read in one batch and decoded by psmux
+/// (`console_reader`): the #742 tap's verdicts first, then a port of
+/// crossterm 0.29's own parser. Reading one record per call cost a few calls
+/// into the console host each, and where those are slow a paste took long
+/// enough to drain that a key written after it was read as part of it
+/// (issue #766). With no console input handle, crossterm reads as before.
 #[inline]
 fn next_queued() -> io::Result<Option<Event>> {
+    // Every record queued is read in one batch and decoded by psmux
+    // (console_reader, issue #766), the #742 tap's verdicts included. crossterm
+    // reads the console only where there is no console input handle at all,
+    // and then never alongside it.
     #[cfg(windows)]
-    if let Some(ev) = crate::console_tap::take_head() {
-        return Ok(Some(ev));
+    if crate::ssh_input::frame_wake::conin().is_some() {
+        return Ok(crate::console_reader::next_event());
     }
     if crossterm::event::poll(Duration::ZERO)? {
         Ok(Some(crossterm::event::read()?))

@@ -1638,7 +1638,8 @@ pub enum Mode {
         process: Option<std::process::Child>,
         width: u16,
         height: u16,
-        close_on_exit: bool,
+        /// When the popup closes: `-E`, `-EE`, `-k` and `-K`.
+        close: crate::popup::PopupClose,
         /// Optional: full Pane powering the popup (for interactive programs)
         popup_pane: Option<Pane>,
         /// Scroll offset for static text popups (lines from top)
@@ -1759,6 +1760,8 @@ pub struct CopyModeState {
     /// Mark and last-jump are pane-local like the rest of copy state (#498)
     pub mark: Option<(usize, u16, u16)>,
     pub last_jump: Option<(u8, char)>,
+    /// tmux's `lastcx` and `lastsx` (see `AppState::copy_last_col`).
+    pub last_col: (u16, u16),
     /// `toggle-position` is pane-local too, so a pane parked in copy mode keeps
     /// its own answer while another pane is focused (#704)
     pub hide_position: bool,
@@ -1837,7 +1840,7 @@ pub struct AppState {
     /// Default: off
     pub allow_predictions: bool,
     pub drag: Option<DragState>,
-    /// In-progress mouse drag on a floating pane (move/resize), if any.
+    /// In-progress mouse drag on a floating pane's border (move/resize), if any.
     pub float_drag: Option<FloatDrag>,
     /// Most recently reported client viewport. New dynamic windows inherit it.
     pub client_area: Rect,
@@ -2001,6 +2004,10 @@ pub struct AppState {
     /// Last f/F/t/T jump as (kind, char), so `;` (jump-again) and `,`
     /// (jump-reverse) can repeat it (#498).
     pub copy_last_jump: Option<(u8, char)>,
+    /// tmux's `lastcx` and `lastsx`: the column a vertical move started from
+    /// and the length of the line it was on, so up and down come back to the
+    /// column, and a cursor at the end of its line stays at the end of each.
+    pub copy_last_col: (u16, u16),
     /// Automatic refresh of the copy-mode snapshot from the live pane, tmux's
     /// `refresh-on` / `refresh-off` / `refresh-toggle` (window-copy.c
     /// `refresh_active`). Off by default. The one shot `refresh-from-pane`,
@@ -2106,6 +2113,16 @@ pub struct AppState {
     /// The command lines waiting for their prompt (no `-b`), by request id:
     /// each gets its reply when the prompt closes, as tmux's client waits.
     pub prompt_waiters: Vec<(u64, std::sync::mpsc::Sender<String>)>,
+    /// The command lines waiting for the popup they opened to go away, by
+    /// that popup's serial. Each gets the exit status of the popup's command,
+    /// as tmux's client waits (cmd-display-menu.c returns CMD_RETURN_WAIT and
+    /// popup_free_cb hands the status to the client).
+    pub popup_waiters: Vec<(u64, std::sync::mpsc::Sender<String>)>,
+    /// Counts the display-popup popups opened, so a waiter can tell its own
+    /// popup from one opened over it.
+    pub popup_serial: u64,
+    /// The exit status of the open popup's command, once it has exited.
+    pub popup_exit: Option<u32>,
     pub created_at: jiff::ZonedDateTime,
     pub next_win_id: usize,
     pub next_pane_id: usize,
@@ -3576,6 +3593,7 @@ impl AppState {
             clipboard_paste_pending: None,
             copy_mark: None,
             copy_last_jump: None,
+            copy_last_col: (0, 0),
             copy_refresh_live: false,
             copy_refresh_version: 0,
             copy_prompt_back: 0,
@@ -3616,6 +3634,9 @@ impl AppState {
             prompt_request: None,
             prompt_request_seq: 0,
             prompt_waiters: Vec::new(),
+            popup_waiters: Vec::new(),
+            popup_serial: 0,
+            popup_exit: None,
             created_at: crate::strftime::now(),
             next_win_id: 1,
             next_pane_id: 1,
@@ -3798,21 +3819,16 @@ pub struct DragState {
     pub total_pixels: u16,
 }
 
-/// An in-progress mouse drag on a floating pane (tmux moves/resizes floats by
-/// dragging). Grabbing the body moves it; grabbing the bottom/right edge resizes.
+/// An in-progress mouse drag on a floating pane's border (tmux
+/// `resize-pane -M` on a floating pane): the top edge moves it, the other
+/// edges and the corners resize it, see `floating::drag_step`.
 #[derive(Clone, Copy)]
 pub struct FloatDrag {
-    /// Index into the active window's `floating` vec.
-    pub index: usize,
-    pub mode: FloatDragMode,
-}
-
-#[derive(Clone, Copy)]
-pub enum FloatDragMode {
-    /// Move: the cursor's offset (dx, dy) from the float's top-left at grab time.
-    Move { dx: u16, dy: u16 },
-    /// Resize from the bottom-right corner.
-    Resize,
+    /// The floating pane's id.
+    pub id: usize,
+    /// The pointer's last cell in the window, tmux's `m->lx`, `m->ly`: each
+    /// step decides from it which part of the border is held.
+    pub last: (u16, u16),
 }
 
 #[derive(Clone)]
@@ -4863,9 +4879,10 @@ pub enum CtrlReq {
     WaitFor(String, WaitForOp),
     DisplayMenu(String, Option<i16>, Option<i16>),
     DisplayMenuDirect(Menu),
-    /// Parsed `display-popup` arguments and whether the popup closes when its
-    /// command exits.
-    DisplayPopup(crate::popup::DisplayPopupArgs, bool),
+    /// Parsed `display-popup` arguments, and for a command line, where its
+    /// reply goes: the exit status of the popup's command once the popup has
+    /// closed, or nothing at once when it does not wait.
+    DisplayPopup(crate::popup::DisplayPopupArgs, Option<std::sync::mpsc::Sender<String>>),
     /// `confirm-before`'s flags, the command it guards, and where to say
     /// `ERROR: no current client` when no client is attached to show it.
     ConfirmBefore(crate::confirm::ConfirmSpec, String, Option<mpsc::Sender<String>>),
