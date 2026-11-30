@@ -3058,6 +3058,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
     // loop iteration wastes CPU.  Exited processes are still reaped promptly
     // (250ms is imperceptible to users).
     let mut last_reap = Instant::now();
+    let mut last_shell_return = Instant::now();
 
     // The real focus (active window index, active pane id) while a
     // CtrlReq::Targeted request runs with its target focused; Some only
@@ -9575,6 +9576,28 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     Some(win.floating.len() - 1)
                 };
                 state_dirty = true;
+            }
+        }
+        // A program that left its pane with mouse tracking or another input mode on
+        // hands the terminal back to the shell here (pane::reset_modes_on_shell_return).
+        if last_shell_return.elapsed() >= Duration::from_millis(250) {
+            last_shell_return = Instant::now();
+            let mut check = |pane: &mut crate::types::Pane| {
+                if pane.dead {
+                    return;
+                }
+                if pane.child_pid.is_none() {
+                    pane.child_pid = crate::platform::mouse_inject::get_child_pid(&*pane.child);
+                }
+                if let Some(pid) = pane.child_pid {
+                    crate::pane::reset_modes_on_shell_return(&pane.output_ring, pid);
+                }
+            };
+            for win in &mut app.windows {
+                crate::tree::for_each_pane_mut(&mut win.root, &mut check);
+                for fp in win.floating.iter_mut() {
+                    check(&mut fp.pane);
+                }
             }
         }
         // Check if all windows/panes have exited (throttled to every 250ms)

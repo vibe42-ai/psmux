@@ -5183,6 +5183,9 @@ struct Staging {
     /// The reader thread is gone.
     done: bool,
     hold: Option<OutputHold>,
+    /// The input modes the pane's output has switched, up to the last byte
+    /// staged (`input_modes`).
+    modes: crate::input_modes::ModeScanner,
 }
 
 impl Staging {
@@ -5199,6 +5202,63 @@ struct PaneFeed {
     staging: Mutex<Staging>,
     cv: Condvar,
     parse: Mutex<PaneParse>,
+    shell: Mutex<ShellReturn>,
+}
+
+/// What the pane looked like while its shell last had it, for handing the
+/// terminal back when a program leaves (`reset_modes_on_shell_return`).
+#[derive(Default)]
+struct ShellReturn {
+    /// Input modes at the shell, taken at the last check that found the
+    /// pane idle with no program having run since the one before.
+    modes: Option<crate::input_modes::InputModes>,
+    /// A check found a program under the shell since `modes` was taken.
+    program_ran: bool,
+}
+
+/// Hand the terminal back to the pane's shell once a program has left it.
+///
+/// Called from the server loop a few times a second.  While the root shell
+/// has no child process the pane's current input modes are remembered; when a
+/// check finds a child the pane is marked as having run a program; and the
+/// first check that finds the shell alone again writes out whatever input
+/// modes the program switched on and never switched off (`input_modes`),
+/// through the staging buffer and the output ring as if the pane had printed
+/// it, so the pane's screen and every control client leave those modes at
+/// once and stop sending the shell reports it reads as typed text.
+///
+/// A pane whose root is not a shell is left alone: its program is the pane.
+pub(crate) fn reset_modes_on_shell_return(ring: &crate::control_ring::Ring, root_pid: u32) {
+    let Some(feed) = feed_for(ring) else { return };
+    let Some(idle) = crate::platform::process_info::shell_root_idle(root_pid) else { return };
+    let mut shell = feed.shell.lock().unwrap_or_else(|e| e.into_inner());
+    if !idle {
+        shell.program_ran = true;
+        return;
+    }
+    if !shell.program_ran {
+        let modes = feed.staging.lock().unwrap_or_else(|e| e.into_inner()).modes.modes();
+        shell.modes = Some(modes);
+        return;
+    }
+    shell.program_ran = false;
+    let Some(baseline) = shell.modes else { return };
+    let mut st = feed.staging.lock().unwrap_or_else(|e| e.into_inner());
+    let reset = st.modes.modes().reset_to(&baseline);
+    if reset.is_empty() {
+        return;
+    }
+    // CAN first: a program killed in the middle of a sequence must not have
+    // the reset read as the rest of it.
+    let mut bytes = Vec::with_capacity(reset.len() + 1);
+    bytes.push(0x18);
+    bytes.extend_from_slice(&reset);
+    st.modes.feed(&bytes);
+    st.bytes.extend_from_slice(&bytes);
+    feed.cv.notify_one();
+    // The server loop must not wait for ring room; a full ring only means
+    // its reader waits, and it is drained on this same pass.
+    let _ = crate::control_ring::append(ring, &bytes);
 }
 
 /// The feeds of the live panes, by the address of their output ring.
@@ -5533,6 +5593,7 @@ pub fn spawn_reader_thread(
             console_host_da1_open: true,
             program_colours: program_colours_reach_psmux(),
         }),
+        shell: Mutex::new(ShellReturn::default()),
     });
     let feed_key = crate::control_ring::key(&output_ring);
     register_feed(&output_ring, &feed);
@@ -5594,6 +5655,7 @@ pub fn spawn_reader_thread(
                     let full = {
                         let mut st = feed_r.staging.lock().unwrap_or_else(|e| e.into_inner());
                         st.bytes.extend_from_slice(&local[..n]);
+                        st.modes.feed(&local[..n]);
                         feed_r.cv.notify_one();
                         crate::control_ring::append(&output_ring_r, &for_control)
                     };

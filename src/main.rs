@@ -52,6 +52,7 @@ mod debug_log;
 mod control;
 mod scrollback;
 mod control_ring;
+mod input_modes;
 mod tmux_passthrough_unwrap;
 mod resize_window;
 mod proxy_pane;

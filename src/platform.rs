@@ -5613,6 +5613,23 @@ pub mod process_info {
         fell_back_to_root_in(&entries, root_pid, &mut |p| entries.creation_of(p))
     }
 
+    /// Is the pane back at its shell: the root is a shell with no child
+    /// process (`pane::reset_modes_on_shell_return`)?  `None` when the root is
+    /// not a shell, a pane made to run one program, whose children say nothing
+    /// about who has the terminal, or when the snapshot failed.  Reads the
+    /// render-path table, so a pane checked every quarter second costs a
+    /// lookup rather than a process walk.
+    pub fn shell_root_idle(root_pid: u32) -> Option<bool> {
+        let entries = process_table(RENDER_PATH_TTL)?;
+        let name = entries.iter()
+            .find(|(pid, _, _)| *pid == root_pid)
+            .map(|(_, _, name)| name.clone())?;
+        if !is_shell_exe(&name) {
+            return None;
+        }
+        Some(fell_back_to_root_in(&entries, root_pid, &mut |p| entries.creation_of(p)))
+    }
+
     /// Pure core of [`foreground_fell_back_to_root`].  It must count children
     /// exactly the way `deepest_descendant` does, genuine edges only: a
     /// survivor whose dead parent's pid was recycled into the pane shell would
@@ -6029,6 +6046,7 @@ pub mod process_info {
     pub fn foreground_is_shell(_root_pid: u32) -> Option<bool> { None }
     pub fn foreground_is_vt_bridge(_root_pid: u32) -> bool { false }
     pub fn foreground_leaf_pid(_root_pid: u32) -> Option<u32> { None }
+    pub fn shell_root_idle(_root_pid: u32) -> Option<bool> { None }
     pub fn pid_in_pane_tree(_root_pid: u32, _pid: u32) -> bool { false }
 }
 
